@@ -1,6 +1,6 @@
 [package]
 name = "hopsfs-native-object-store"
-version = "1.2.3"
+version = "1.3.0"
 edition = "2024"
 authors = ["Adam Binford <adamq43@gmail.com>", "Hamid Ghasemirahni <hamid@hopsworks.ai>", "Salman Niazi<salman@hopsworks.ai>"]
 homepage = "https://github.com/logicalclocks/hopsfs-native-object-store/tree/dev"
@@ -22,7 +22,7 @@ async-trait = "0.1"
 bytes = "1"
 chrono = "0.4"
 futures = "0.3"
-object_store = "0.12.5"
+object_store = "0.13.2"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "net", "io-util", "macros", "sync", "time"] }
 libc = "0.2"

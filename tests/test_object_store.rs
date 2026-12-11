@@ -2,7 +2,7 @@
 mod test {
     use bytes::{Buf, BufMut, BytesMut};
     use hopsfs_native_object_store::{HdfsObjectStore, HopsClient, WriteOptions};
-    use object_store::{PutMode, PutOptions, PutPayload};
+    use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload};
     use serial_test::serial;
     use std::sync::Arc;
 
@@ -53,7 +53,7 @@ mod test {
     }
 
     async fn test_object_store_head(store: &HdfsObjectStore) -> object_store::Result<()> {
-        use object_store::{path::Path, ObjectStore};
+        use object_store::path::Path;
 
         let head = store.head(&Path::from("/testfile")).await?;
         assert_eq!(head.location, Path::from("/testfile"));
@@ -67,7 +67,7 @@ mod test {
 
     async fn test_object_store_list(store: &HdfsObjectStore) -> object_store::Result<()> {
         use futures::StreamExt;
-        use object_store::{path::Path, ObjectMeta, ObjectStore};
+        use object_store::{path::Path, ObjectMeta};
 
         let list: Vec<object_store::Result<ObjectMeta>> =
             store.list(Some(&Path::from("/"))).collect().await;
@@ -92,7 +92,7 @@ mod test {
     }
 
     async fn test_object_store_rename(store: &HdfsObjectStore) -> object_store::Result<()> {
-        use object_store::{path::Path, ObjectStore};
+        use object_store::path::Path;
 
         store
             .rename(&Path::from("/testfile"), &Path::from("/testfile2"))
@@ -112,7 +112,7 @@ mod test {
     }
 
     async fn test_object_store_read(store: &HdfsObjectStore) -> object_store::Result<()> {
-        use object_store::{path::Path, ObjectStore};
+        use object_store::path::Path;
 
         let location = Path::from("/testfile");
 
@@ -129,7 +129,7 @@ mod test {
     }
 
     async fn test_object_store_write(store: &HdfsObjectStore) -> object_store::Result<()> {
-        use object_store::{path::Path, ObjectStore};
+        use object_store::path::Path;
 
         store
             .put(&Path::from("/newfile"), PutPayload::new())
@@ -193,7 +193,7 @@ mod test {
     async fn test_object_store_write_multipart(
         store: &HdfsObjectStore,
     ) -> object_store::Result<()> {
-        use object_store::{path::Path, ObjectStore};
+        use object_store::path::Path;
 
         let mut uploader = store.put_multipart(&"/newfile".into()).await?;
         uploader.complete().await?;
@@ -243,9 +243,9 @@ mod test {
 
         // Test aborting
         let mut uploader = store.put_multipart(&"/newfile".into()).await?;
-        assert!(store.head(&"/.newfile.tmp.1".into()).await.is_ok());
+        assert_eq!(count_tmp_files(store, "newfile").await?, 1);
         uploader.abort().await?;
-        assert!(store.head(&"/.newfile.tmp.1".into()).await.is_err());
+        assert_eq!(count_tmp_files(store, "newfile").await?, 0);
         assert!(store.head(&"/newfile".into()).await.is_err());
 
         // Test multiple uploads to the same destination, default is to overwrite
@@ -262,8 +262,26 @@ mod test {
         Ok(())
     }
 
+    /// Temporary upload files for `/<name>`, which the store names `.<name>.<uuid>.tmp`.
+    async fn count_tmp_files(store: &HdfsObjectStore, name: &str) -> object_store::Result<usize> {
+        use object_store::path::Path;
+
+        let prefix = format!(".{name}.");
+        let listing = store.list_with_delimiter(Some(&Path::from("/"))).await?;
+        Ok(listing
+            .objects
+            .iter()
+            .filter(|object| {
+                object
+                    .location
+                    .filename()
+                    .is_some_and(|file| file.starts_with(&prefix) && file.ends_with(".tmp"))
+            })
+            .count())
+    }
+
     async fn test_object_store_copy(store: &HdfsObjectStore) -> object_store::Result<()> {
-        use object_store::{path::Path, ObjectStore};
+        use object_store::path::Path;
 
         store
             .put(&Path::from("/newfile"), PutPayload::new())
