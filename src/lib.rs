@@ -22,11 +22,10 @@ use futures::{
     FutureExt,
 };
 use object_store::path::Error::InvalidPath;
-#[allow(deprecated)]
 use object_store::{
-    path::Path, GetOptions, GetRange, GetResult, GetResultPayload, ListResult, MultipartUpload,
-    ObjectMeta, ObjectStore, PutMode, PutMultipartOpts, PutOptions, PutPayload, PutResult, Result,
-    UploadPart,
+    path::Path, CopyMode, CopyOptions, GetOptions, GetRange, GetResult, GetResultPayload,
+    ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMode, PutMultipartOptions,
+    PutOptions, PutPayload, PutResult, RenameOptions, RenameTargetMode, Result, UploadPart,
 };
 use std::collections::VecDeque;
 use std::{
@@ -42,6 +41,9 @@ use tokio::{
 };
 
 pub type Client = HopsClient;
+
+/// Deletes in flight at once in [`ObjectStore::delete_stream`].
+const DELETE_CONCURRENCY: usize = 10;
 
 use crate::client::ReadRangeStream;
 pub use crate::client::{FileStatus, FileWriter, HdfsError, WriteOptions};
@@ -181,15 +183,32 @@ impl HdfsObjectStore {
             .build()
     }
 
-    async fn internal_copy(&self, from: &Path, to: &Path, overwrite: bool) -> Result<()> {
-        self.client
-            .hdfs_copy(
-                &make_absolute_file(from),
-                &make_absolute_file(to),
-                overwrite,
-            )
+    /// Metadata of the file at `location`. Fails on a directory.
+    async fn file_meta(&self, location: &Path) -> Result<ObjectMeta> {
+        let status = self
+            .client
+            .get_file_info(&make_absolute_file(location))
             .await
-            .to_object_store_err()
+            .to_object_store_err()?;
+
+        if status.isdir {
+            return Err(HdfsError::IsADirectoryError(
+                "Head must be called on a file".to_string(),
+            ))
+            .to_object_store_err();
+        }
+
+        Ok(ObjectMeta {
+            location: location.clone(),
+            last_modified: DateTime::<Utc>::from_timestamp(status.modification_time as i64, 0)
+                .unwrap(),
+            size: status
+                .length
+                .try_into()
+                .expect("unable to convert status.length to usize"),
+            e_tag: Some(get_etag(&status)),
+            version: None,
+        })
     }
 
     async fn open_tmp_file(&self, file_path: &str) -> Result<(FileWriter, String)> {
@@ -284,7 +303,7 @@ impl ObjectStore for HdfsObjectStore {
                 .await
                 .to_object_store_err()?;
 
-            let e_tag = self.head(location).await?.e_tag;
+            let e_tag = self.file_meta(location).await?.e_tag;
 
             Ok(PutResult {
                 e_tag,
@@ -302,11 +321,10 @@ impl ObjectStore for HdfsObjectStore {
 
     /// Create a multipart writer that writes to a temporary file in a background task, and renames
     /// to the final destination on complete.
-    #[allow(deprecated)]
     async fn put_multipart_opts(
         &self,
         location: &Path,
-        _opts: PutMultipartOpts,
+        _opts: PutMultipartOptions,
     ) -> Result<Box<dyn MultipartUpload>> {
         let final_file_path = make_absolute_file(location);
 
@@ -323,9 +341,18 @@ impl ObjectStore for HdfsObjectStore {
 
     /// Reads data for the specified location.
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
-        let meta = self.head(location).await?;
+        let meta = self.file_meta(location).await?;
 
         options.check_preconditions(&meta)?;
+
+        if options.head {
+            return Ok(GetResult {
+                payload: GetResultPayload::Stream(futures::stream::empty().boxed()),
+                meta,
+                range: 0..0,
+                attributes: Default::default(),
+            });
+        }
 
         let range = options
             .range
@@ -365,50 +392,34 @@ impl ObjectStore for HdfsObjectStore {
         })
     }
 
-    /// Return the metadata for the specified location
-    async fn head(&self, location: &Path) -> Result<ObjectMeta> {
-        let status = self
-            .client
-            .get_file_info(&make_absolute_file(location))
-            .await
-            .to_object_store_err()?;
+    /// Delete the objects at the given locations, yielding each deleted path in input order.
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, Result<Path>>,
+    ) -> BoxStream<'static, Result<Path>> {
+        let client = Arc::clone(&self.client);
+        locations
+            .map(move |location| {
+                let client = Arc::clone(&client);
+                async move {
+                    let location = location?;
+                    let deleted = client
+                        .delete(&make_absolute_file(&location), false)
+                        .await
+                        .to_object_store_err()?;
 
-        if status.isdir {
-            return Err(HdfsError::IsADirectoryError(
-                "Head must be called on a file".to_string(),
-            ))
-            .to_object_store_err();
-        }
+                    if !deleted {
+                        return Err(HdfsError::OperationFailed(
+                            "failed to delete object".to_string(),
+                        ))
+                        .to_object_store_err();
+                    }
 
-        Ok(ObjectMeta {
-            location: location.clone(),
-            last_modified: DateTime::<Utc>::from_timestamp(status.modification_time as i64, 0)
-                .unwrap(),
-            size: status
-                .length
-                .try_into()
-                .expect("unable to convert status.length to usize"),
-            e_tag: Some(get_etag(&status)),
-            version: None,
-        })
-    }
-
-    /// Delete the object at the specified location.
-    async fn delete(&self, location: &Path) -> Result<()> {
-        let result = self
-            .client
-            .delete(&make_absolute_file(location), false)
-            .await
-            .to_object_store_err()?;
-
-        if !result {
-            Err(HdfsError::OperationFailed(
-                "failed to delete object".to_string(),
-            ))
-            .to_object_store_err()?
-        }
-
-        Ok(())
+                    Ok(location)
+                }
+            })
+            .buffered(DELETE_CONCURRENCY)
+            .boxed()
     }
 
     /// List all the objects with the given prefix.
@@ -466,53 +477,53 @@ impl ObjectStore for HdfsObjectStore {
         })
     }
 
-    /// Renames a file. This operation is guaranteed to be atomic.
-    async fn rename(&self, from: &Path, to: &Path) -> Result<()> {
-        // Make sure the parent directory exists
-        let mut parent: Vec<_> = to.parts().collect();
-        parent.pop();
+    /// Renames a file atomically. With [`RenameTargetMode::Create`] it fails if the destination
+    /// exists, and the destination's parent directory must already exist.
+    async fn rename_opts(&self, from: &Path, to: &Path, options: RenameOptions) -> Result<()> {
+        let overwrite = match options.target_mode {
+            RenameTargetMode::Overwrite => true,
+            RenameTargetMode::Create => false,
+        };
 
-        if !parent.is_empty() {
-            let parent_path: Path = parent.into_iter().collect();
-            self.client
-                .mkdir(&make_absolute_dir(&parent_path))
-                .await
-                .to_object_store_err()?;
+        if overwrite {
+            let mut parent: Vec<_> = to.parts().collect();
+            parent.pop();
+
+            if !parent.is_empty() {
+                let parent_path: Path = parent.into_iter().collect();
+                self.client
+                    .mkdir(&make_absolute_dir(&parent_path))
+                    .await
+                    .to_object_store_err()?;
+            }
         }
 
-        Ok(self
-            .client
-            .rename(&make_absolute_file(from), &make_absolute_file(to), true)
+        self.client
+            .rename(
+                &make_absolute_file(from),
+                &make_absolute_file(to),
+                overwrite,
+            )
             .await
-            .to_object_store_err()?)
+            .to_object_store_err()
     }
 
-    /// Renames a file only if the destination doesn't exist. This operation is guaranteed
-    /// to be atomic.
-    async fn rename_if_not_exists(&self, from: &Path, to: &Path) -> Result<()> {
-        Ok(self
-            .client
-            .rename(&make_absolute_file(from), &make_absolute_file(to), false)
+    /// Copy an object from one path to another in the same object store. With
+    /// [`CopyMode::Create`] it fails if the destination exists.
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
+        let overwrite = match options.mode {
+            CopyMode::Overwrite => true,
+            CopyMode::Create => false,
+        };
+
+        self.client
+            .hdfs_copy(
+                &make_absolute_file(from),
+                &make_absolute_file(to),
+                overwrite,
+            )
             .await
-            .to_object_store_err()?)
-    }
-
-    /// Copy an object from one path to another in the same object store.
-    ///
-    /// If there exists an object at the destination, it will be overwritten.
-    async fn copy(&self, from: &Path, to: &Path) -> Result<()> {
-        self.internal_copy(from, to, true).await
-    }
-
-    /// Copy an object from one path to another, only if destination is empty.
-    ///
-    /// Will return an error if the destination already has an object.
-    ///
-    /// Performs an atomic operation if the underlying object storage supports it.
-    /// If atomic operations are not supported by the underlying object storage (like S3)
-    /// it will return an error.
-    async fn copy_if_not_exists(&self, from: &Path, to: &Path) -> Result<()> {
-        self.internal_copy(from, to, false).await
+            .to_object_store_err()
     }
 }
 
