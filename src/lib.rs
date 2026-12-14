@@ -18,8 +18,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 pub use client::HopsClient;
 use futures::{
-    stream::{BoxStream, StreamExt},
     FutureExt,
+    stream::{BoxStream, StreamExt},
 };
 use object_store::path::Error::InvalidPath;
 use object_store::{
