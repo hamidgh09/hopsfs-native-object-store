@@ -5,7 +5,8 @@ mod test {
     use hopsfs_native_object_store::HdfsObjectStore;
     use object_store::path::Path;
     use object_store::{
-        GetOptions, GetRange, GetResultPayload, ObjectStore, PutMode, PutOptions, PutPayload,
+        GetOptions, GetRange, GetResultPayload, ObjectStore, ObjectStoreExt, PutMode, PutOptions,
+        PutPayload,
     };
     use std::collections::HashMap;
     #[test]

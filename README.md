@@ -6,6 +6,7 @@ This is a fork of [hdfs-native-object-store](https://github.com/datafusion-contr
 # Compatibility
 | hopsfs-object-store | Upstream Version | object_store    | HopsFS                             |
 |---------------------|------------------|-----------------|------------------------------------|
+| 1.3.0               | 0.16.x           | >=0.13.2, <0.14 | >=3.4.3.5-EE-RC0                   |
 | 1.2.3               | 0.15.x           | >=0.12.2, <0.13 | >=3.4.3.5-EE-RC0                   |
 | 1.2.2               | 0.15.x           | >=0.12.2, <0.13 | >=3.4.3.4-EE-RC0, <3.4.3.5-EE-RC0  |
 | 1.2.1               | 0.15.x           | >=0.12.2, <0.13 | >=3.4.3.1-EE-RC0, <3.4.3.4-EE-RC0  |
